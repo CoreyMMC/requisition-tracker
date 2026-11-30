@@ -1,3 +1,4 @@
+
 'use client'
 
 import Link from 'next/link'
@@ -9,6 +10,11 @@ type LevelFilter = 3 | 5 | 'both'
 type ItemSuggestion = {
   item_no: string
   item_name: string
+}
+
+type SearchRow = {
+  item_no: string | null
+  item_name: string | null
 }
 
 type OrderSummary = {
@@ -49,78 +55,248 @@ type HistoryRow = {
   order: OrderSummary | null
 }
 
-function pad2(value: number) {
-  return String(value).padStart(2, '0')
+const PAGE_SIZE = 1000
+
+function clean(value: string | null | undefined) {
+  return (value ?? '').replace(/\s+/g, ' ').trim()
 }
 
-function formatDateForDisplay(value: string | null | undefined) {
+function formatDate(value: string | null | undefined) {
   if (!value) return '—'
 
-  const trimmed = value.trim()
+  const text = value.trim()
 
-  const isoMatch = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})/)
-  if (isoMatch) {
-    const year = Number(isoMatch[1])
-    const month = Number(isoMatch[2])
-    const day = Number(isoMatch[3])
-    return `${pad2(day)}/${pad2(month)}/${year}`
+  const iso = text.match(
+    /^(\d{4})-(\d{2})-(\d{2})/
+  )
+
+  if (iso) {
+    return `${iso[3]}/${iso[2]}/${iso[1]}`
   }
 
-  const auMatch = trimmed.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2}|\d{4})$/)
-  if (auMatch) {
-    const day = Number(auMatch[1])
-    const month = Number(auMatch[2])
-    let year = Number(auMatch[3])
+  const au = text.match(
+    /^(\d{1,2})[/-](\d{1,2})[/-](\d{2}|\d{4})$/
+  )
 
-    if (auMatch[3].length === 2) {
-      year += 2000
-    }
+  if (au) {
+    const day = au[1].padStart(2, '0')
+    const month = au[2].padStart(2, '0')
+    const year =
+      au[3].length === 2
+        ? `20${au[3]}`
+        : au[3]
 
-    return `${pad2(day)}/${pad2(month)}/${year}`
+    return `${day}/${month}/${year}`
   }
 
-  return trimmed
+  return text
 }
 
-function getSortableTimestamp(value: string | null | undefined) {
+function timestamp(value: string | null | undefined) {
   if (!value) return 0
 
-  const trimmed = value.trim()
+  const text = value.trim()
 
-  const isoMatch = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})/)
-  if (isoMatch) {
-    const year = Number(isoMatch[1])
-    const month = Number(isoMatch[2]) - 1
-    const day = Number(isoMatch[3])
-    return new Date(year, month, day).getTime()
+  const iso = text.match(
+    /^(\d{4})-(\d{2})-(\d{2})/
+  )
+
+  if (iso) {
+    return new Date(
+      Number(iso[1]),
+      Number(iso[2]) - 1,
+      Number(iso[3])
+    ).getTime()
   }
 
-  const auMatch = trimmed.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2}|\d{4})$/)
-  if (auMatch) {
-    const day = Number(auMatch[1])
-    const month = Number(auMatch[2]) - 1
-    let year = Number(auMatch[3])
+  const au = text.match(
+    /^(\d{1,2})[/-](\d{1,2})[/-](\d{2}|\d{4})$/
+  )
 
-    if (auMatch[3].length === 2) {
-      year += 2000
-    }
+  if (au) {
+    let year = Number(au[3])
+    if (au[3].length === 2) year += 2000
 
-    return new Date(year, month, day).getTime()
+    return new Date(
+      year,
+      Number(au[2]) - 1,
+      Number(au[1])
+    ).getTime()
   }
 
-  const fallback = new Date(trimmed).getTime()
-  return Number.isNaN(fallback) ? 0 : fallback
+  const result = new Date(text).getTime()
+
+  return Number.isNaN(result) ? 0 : result
 }
 
 function formatQty(value: number) {
-  if (Number.isInteger(value)) return String(value)
   return String(value)
 }
 
-function normaliseHistoryRows(rows: RawHistoryRow[]): HistoryRow[] {
+// Escape SQL LIKE wildcards so a code containing
+// an underscore or percent symbol can be searched
+// as literal text.
+function escapeLike(value: string) {
+  return value.replace(/[\\%_]/g, '\\$&')
+}
+
+function matchesAllWords(
+  itemName: string,
+  searchText: string
+) {
+  const name = clean(itemName).toLowerCase()
+  const words = clean(searchText)
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean)
+
+  return words.every((word) => {
+    if (name.includes(word)) return true
+
+    // Also match common singular/plural differences:
+    // "bin liners" should match "bin liner".
+    if (
+      word.endsWith('s') &&
+      name.includes(word.slice(0, -1))
+    ) {
+      return true
+    }
+
+    if (
+      word.endsWith('es') &&
+      name.includes(word.slice(0, -2))
+    ) {
+      return true
+    }
+
+    return false
+  })
+}
+
+function chooseBestName(
+  names: string[]
+): string {
+  const unique = Array.from(
+    new Set(
+      names.map(clean).filter(Boolean)
+    )
+  )
+
+  if (!unique.length) return ''
+
+  // Prefer the more descriptive saved name.
+  // Do not merge items with different codes.
+  unique.sort((a, b) => {
+    const score = (value: string) => {
+      const lower = value.toLowerCase()
+      let result = value.length
+
+      if (lower.includes('approved')) {
+        result += 100
+      }
+
+      if (lower.includes('liquidated')) {
+        result += 100
+      }
+
+      return result
+    }
+
+    return score(b) - score(a)
+  })
+
+  return unique[0]
+}
+
+function dedupeSuggestions(
+  rows: SearchRow[]
+): ItemSuggestion[] {
+  const coded = new Map<
+    string,
+    {
+      code: string
+      names: string[]
+    }
+  >()
+
+  const uncoded = new Map<
+    string,
+    ItemSuggestion
+  >()
+
+  for (const row of rows) {
+    const code = clean(row.item_no)
+    const name = clean(row.item_name)
+
+    if (!code && !name) continue
+
+    if (code) {
+      const key = code.toLowerCase()
+      const existing = coded.get(key)
+
+      if (existing) {
+        if (name) existing.names.push(name)
+      } else {
+        coded.set(key, {
+          code,
+          names: name ? [name] : [],
+        })
+      }
+
+      continue
+    }
+
+    const key = name.toLowerCase()
+
+    if (!uncoded.has(key)) {
+      uncoded.set(key, {
+        item_no: '',
+        item_name: name,
+      })
+    }
+  }
+
+  const result: ItemSuggestion[] = [
+    ...Array.from(coded.values()).map(
+      ({ code, names }) => ({
+        item_no: code,
+        item_name: chooseBestName(names),
+      })
+    ),
+    ...Array.from(uncoded.values()),
+  ]
+
+  return result.sort((a, b) => {
+    const compareName = a.item_name.localeCompare(
+      b.item_name,
+      undefined,
+      {
+        sensitivity: 'base',
+        numeric: true,
+      }
+    )
+
+    if (compareName !== 0) {
+      return compareName
+    }
+
+    return a.item_no.localeCompare(
+      b.item_no,
+      undefined,
+      {
+        sensitivity: 'base',
+        numeric: true,
+      }
+    )
+  })
+}
+
+function normaliseHistoryRows(
+  rows: RawHistoryRow[]
+): HistoryRow[] {
   return rows
     .map((row) => {
-      const orderValue = Array.isArray(row.order)
+      const order = Array.isArray(row.order)
         ? row.order[0] ?? null
         : row.order ?? null
 
@@ -130,159 +306,122 @@ function normaliseHistoryRows(rows: RawHistoryRow[]): HistoryRow[] {
         line_no: Number(row.line_no ?? 0),
         item_no: row.item_no ?? '',
         item_name: row.item_name ?? '',
-        qty_ordered: Number(row.qty_ordered ?? 0),
-        qty_received: Number(row.qty_received ?? 0),
+        qty_ordered: Number(
+          row.qty_ordered ?? 0
+        ),
+        qty_received: Number(
+          row.qty_received ?? 0
+        ),
         complete: row.complete === true,
         follow_up: row.follow_up === true,
         back_order: row.back_order === true,
         comments: row.comments ?? '',
-        order: orderValue,
+        order,
       }
     })
     .sort((a, b) => {
-      const dateDiff =
-        getSortableTimestamp(b.order?.order_date) -
-        getSortableTimestamp(a.order?.order_date)
+      const difference =
+        timestamp(b.order?.order_date) -
+        timestamp(a.order?.order_date)
 
-      if (dateDiff !== 0) return dateDiff
+      if (difference !== 0) return difference
 
       return b.line_no - a.line_no
     })
 }
 
-function cleanText(value: string | null | undefined) {
-  return (value ?? '').replace(/\s+/g, ' ').trim()
-}
-
-function normaliseNameForNoCodeDedup(value: string) {
-  return cleanText(value).toLowerCase()
-}
-
-function scoreSuggestionName(name: string) {
-  const cleaned = cleanText(name)
-  const lower = cleaned.toLowerCase()
-
-  let score = 0
-
-  score += cleaned.length
-
-  if (lower.includes('approved liquidated')) score += 500
-  if (/\bapproved\b/.test(lower)) score += 100
-  if (/\bliquidated\b/.test(lower)) score += 100
-
-  const decimalMatches = cleaned.match(/\b\d+\.\d{1,2}\b/g)
-  if (decimalMatches) {
-    score += decimalMatches.length * 120
-  }
-
-  const packetCountMatches = cleaned.match(/\b\d+\s+packet\b/gi)
-  if (packetCountMatches) {
-    score += packetCountMatches.length * 50
-  }
-
-  return score
-}
-
-function choosePreferredSuggestion(rows: ItemSuggestion[]) {
-  const cleanedRows = rows
-    .map((row) => ({
-      item_no: cleanText(row.item_no),
-      item_name: cleanText(row.item_name),
-    }))
-    .filter((row) => row.item_no || row.item_name)
-
-  if (cleanedRows.length === 0) {
-    return {
-      item_no: '',
-      item_name: '',
-    }
-  }
-
-  const sorted = [...cleanedRows].sort((a, b) => {
-    const scoreDiff = scoreSuggestionName(a.item_name) - scoreSuggestionName(b.item_name)
-    if (scoreDiff !== 0) return scoreDiff
-
-    const nameLengthDiff = a.item_name.length - b.item_name.length
-    if (nameLengthDiff !== 0) return nameLengthDiff
-
-    return a.item_name.localeCompare(b.item_name, undefined, {
-      sensitivity: 'base',
-      numeric: true,
-    })
-  })
-
-  return sorted[0]
-}
-
-function dedupeSuggestions(rows: ItemSuggestion[]) {
-  const byCode = new Map<string, ItemSuggestion[]>()
-  const noCodeMap = new Map<string, ItemSuggestion>()
-
-  for (const row of rows) {
-    const itemNo = cleanText(row.item_no)
-    const itemName = cleanText(row.item_name)
-
-    if (!itemNo && !itemName) continue
-
-    if (itemNo) {
-      const existing = byCode.get(itemNo) ?? []
-      existing.push({
-        item_no: itemNo,
-        item_name: itemName,
-      })
-      byCode.set(itemNo, existing)
-      continue
-    }
-
-    const noCodeKey = normaliseNameForNoCodeDedup(itemName)
-    if (!noCodeMap.has(noCodeKey)) {
-      noCodeMap.set(noCodeKey, {
-        item_no: '',
-        item_name: itemName,
-      })
-    }
-  }
-
-  const dedupedByCode = Array.from(byCode.values()).map((group) =>
-    choosePreferredSuggestion(group)
+function CheckButton({
+  checked,
+  label,
+  color,
+  border,
+  onClick,
+}: {
+  checked: boolean
+  label: string
+  color: string
+  border: string
+  onClick: () => void
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      title={label}
+      aria-label={label}
+      aria-pressed={checked}
+      style={{
+        width: 20,
+        height: 20,
+        display: 'inline-flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        borderRadius: 4,
+        border: checked
+          ? `2px solid ${border}`
+          : '2px solid #9ca3af',
+        backgroundColor: checked
+          ? color
+          : '#ffffff',
+        color: checked
+          ? '#ffffff'
+          : 'transparent',
+        fontWeight: 700,
+        fontSize: 12,
+        cursor: 'pointer',
+        padding: 0,
+      }}
+    >
+      ✓
+    </button>
   )
-
-  const dedupedNoCode = Array.from(noCodeMap.values())
-
-  return [...dedupedByCode, ...dedupedNoCode].sort((a, b) => {
-    const nameCompare = a.item_name.localeCompare(b.item_name, undefined, {
-      sensitivity: 'base',
-      numeric: true,
-    })
-    if (nameCompare !== 0) return nameCompare
-
-    return a.item_no.localeCompare(b.item_no, undefined, {
-      sensitivity: 'base',
-      numeric: true,
-    })
-  })
 }
 
 export default function SearchMissingItemPage() {
   const supabase = createClient()
 
   const [query, setQuery] = useState('')
-  const [activeLevel, setActiveLevel] = useState<LevelFilter>('both')
-  const [suggestions, setSuggestions] = useState<ItemSuggestion[]>([])
-  const [selectedItem, setSelectedItem] = useState<ItemSuggestion | null>(null)
-  const [historyRows, setHistoryRows] = useState<HistoryRow[]>([])
+  const [activeLevel, setActiveLevel] =
+    useState<LevelFilter>('both')
+
+  const [suggestions, setSuggestions] =
+    useState<ItemSuggestion[]>([])
+
+  const [selectedItem, setSelectedItem] =
+    useState<ItemSuggestion | null>(null)
+
+  const [historyRows, setHistoryRows] =
+    useState<HistoryRow[]>([])
+
+  const historyRef = useRef<HistoryRow[]>([])
+
   const [searching, setSearching] = useState(false)
-  const [loadingHistory, setLoadingHistory] = useState(false)
+  const [loadingHistory, setLoadingHistory] =
+    useState(false)
+
   const [statusMessage, setStatusMessage] = useState(
     'Type an item name or item code, then click Search'
   )
 
-  const autosaveTimers = useRef<Record<string, ReturnType<typeof setTimeout>>>({})
-  const statusClearTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const searchRequest = useRef(0)
+  const historyRequest = useRef(0)
+
+  const autosaveTimers = useRef<
+    Record<string, ReturnType<typeof setTimeout>>
+  >({})
+
+  const statusClearTimer = useRef<
+    ReturnType<typeof setTimeout> | null
+  >(null)
 
   useEffect(() => {
     return () => {
-      Object.values(autosaveTimers.current).forEach(clearTimeout)
+      searchRequest.current++
+      historyRequest.current++
+
+      Object.values(autosaveTimers.current).forEach(
+        clearTimeout
+      )
 
       if (statusClearTimer.current) {
         clearTimeout(statusClearTimer.current)
@@ -290,7 +429,12 @@ export default function SearchMissingItemPage() {
     }
   }, [])
 
-  function setTemporaryStatus(message: string) {
+  function replaceHistory(rows: HistoryRow[]) {
+    historyRef.current = rows
+    setHistoryRows(rows)
+  }
+
+  function temporaryStatus(message: string) {
     setStatusMessage(message)
 
     if (statusClearTimer.current) {
@@ -302,149 +446,289 @@ export default function SearchMissingItemPage() {
     }, 1800)
   }
 
-  async function handleSearch(level: LevelFilter = activeLevel) {
-    const trimmed = query.trim()
+  // Retrieve every matching page instead of just 25 rows.
+  // The ordered pagination also avoids Supabase's
+  // default 1,000-row response limit.
+  async function fetchMatches(
+    field: 'item_no' | 'item_name',
+    term: string,
+    level: LevelFilter
+  ): Promise<SearchRow[]> {
+    const result: SearchRow[] = []
 
-    if (!trimmed) {
-      setSuggestions([])
-      setSelectedItem(null)
-      setHistoryRows([])
-      setStatusMessage('Enter an item code or item name first')
+    for (let offset = 0; ; offset += PAGE_SIZE) {
+      let request = supabase
+        .from('order_items')
+        .select(
+          'item_no,item_name,order:orders!inner(level)'
+        )
+        .ilike(field, `%${escapeLike(term)}%`)
+        .order('id', { ascending: true })
+        .range(
+          offset,
+          offset + PAGE_SIZE - 1
+        )
+
+      if (level !== 'both') {
+        request = request.eq(
+          'order.level',
+          level
+        )
+      }
+
+      const { data, error } = await request
+
+      if (error) {
+        throw new Error(error.message)
+      }
+
+      const page = (
+        data ?? []
+      ) as unknown as SearchRow[]
+
+      result.push(...page)
+
+      if (page.length < PAGE_SIZE) {
+        break
+      }
+    }
+
+    return result
+  }
+
+  async function handleSearch(
+    level: LevelFilter = activeLevel
+  ) {
+    const text = query.trim()
+    const requestId = ++searchRequest.current
+
+    ++historyRequest.current
+    replaceHistory([])
+    setSelectedItem(null)
+    setSuggestions([])
+
+    if (!text) {
+      setSearching(false)
+      setStatusMessage(
+        'Enter an item code or item name first'
+      )
       return
     }
 
     setSearching(true)
-    setSelectedItem(null)
-    setHistoryRows([])
-    setSuggestions([])
+    setLoadingHistory(false)
     setStatusMessage('Searching matching items...')
 
-    // Search only orders from the selected level (or both levels).
-    const codeQuery = supabase
-      .from('order_items')
-      .select('item_no, item_name, order:orders!inner(level)')
-      .ilike('item_no', `%${trimmed}%`)
-      .limit(25)
+    try {
+      const words = text.split(/\s+/)
 
-    const nameQuery = supabase
-      .from('order_items')
-      .select('item_no, item_name, order:orders!inner(level)')
-      .ilike('item_name', `%${trimmed}%`)
-      .limit(25)
+      // Exact code lookup uses the full search text.
+      // A multiword name search starts with its first
+      // word, then checks every word locally.
+      const nameSearchTerm =
+        words.length > 1 ? words[0] : text
 
-    if (level !== 'both') {
-      codeQuery.eq('order.level', level)
-      nameQuery.eq('order.level', level)
+      const [codeRows, nameRows] = await Promise.all([
+        fetchMatches('item_no', text, level),
+        fetchMatches(
+          'item_name',
+          nameSearchTerm,
+          level
+        ),
+      ])
+
+      if (requestId !== searchRequest.current) {
+        return
+      }
+
+      const matchingNames =
+        words.length > 1
+          ? nameRows.filter((row) =>
+              matchesAllWords(
+                row.item_name ?? '',
+                text
+              )
+            )
+          : nameRows
+
+      const combined = dedupeSuggestions([
+        ...codeRows,
+        ...matchingNames,
+      ])
+
+      setSuggestions(combined)
+
+      if (combined.length === 0) {
+        setStatusMessage(
+          'No matching items found in saved requisitions. ' +
+          'A new stock-list code will only appear here ' +
+          'after it exists in at least one saved order.'
+        )
+      } else {
+        setStatusMessage(
+          `Found ${combined.length} matching ` +
+          `item${combined.length === 1 ? '' : 's'} — ` +
+          'click the exact code to view its history.'
+        )
+      }
+    } catch (error) {
+      if (requestId !== searchRequest.current) {
+        return
+      }
+
+      setStatusMessage(
+        `Search failed: ${
+          error instanceof Error
+            ? error.message
+            : String(error)
+        }`
+      )
+    } finally {
+      if (requestId === searchRequest.current) {
+        setSearching(false)
+      }
     }
-
-    const [codeResult, nameResult] = await Promise.all([codeQuery, nameQuery])
-
-    setSearching(false)
-
-    const firstError = codeResult.error || nameResult.error
-
-    if (firstError) {
-      setStatusMessage(`Search failed: ${firstError.message}`)
-      return
-    }
-
-    const merged = dedupeSuggestions([
-      ...((codeResult.data ?? []) as ItemSuggestion[]),
-      ...((nameResult.data ?? []) as ItemSuggestion[]),
-    ])
-
-    setSuggestions(merged)
-
-    if (merged.length === 0) {
-      setStatusMessage('No matching items found')
-      return
-    }
-
-    setStatusMessage(
-      `Found ${merged.length} matching item${merged.length === 1 ? '' : 's'} — click the exact one`
-    )
   }
 
   async function loadHistoryForSuggestion(
     suggestion: ItemSuggestion,
     level: LevelFilter = activeLevel
   ) {
+    const requestId = ++historyRequest.current
+
     setSelectedItem(suggestion)
     setLoadingHistory(true)
-    setHistoryRows([])
+    replaceHistory([])
     setStatusMessage('Loading order history...')
 
-    let queryBuilder = supabase
-      .from('order_items')
-      .select(`
-        id,
-        order_id,
-        line_no,
-        item_no,
-        item_name,
-        qty_ordered,
-        qty_received,
-        complete,
-        follow_up,
-        back_order,
-        comments,
-        order:orders!inner (
-          id,
-          requisition_number,
-          po_number,
-          order_date,
-          level
-        )
-      `)
+    try {
+      const all: RawHistoryRow[] = []
 
-    if (suggestion.item_no.trim()) {
-      queryBuilder = queryBuilder.eq('item_no', suggestion.item_no.trim())
-    } else {
-      queryBuilder = queryBuilder.eq('item_name', suggestion.item_name.trim())
+      for (
+        let offset = 0;
+        ;
+        offset += PAGE_SIZE
+      ) {
+        let request = supabase
+          .from('order_items')
+          .select(`
+            id,
+            order_id,
+            line_no,
+            item_no,
+            item_name,
+            qty_ordered,
+            qty_received,
+            complete,
+            follow_up,
+            back_order,
+            comments,
+            order:orders!inner (
+              id,
+              requisition_number,
+              po_number,
+              order_date,
+              level
+            )
+          `)
+          .order('id', { ascending: true })
+          .range(
+            offset,
+            offset + PAGE_SIZE - 1
+          )
+
+        if (suggestion.item_no.trim()) {
+          // Exact, case-insensitive code match.
+          request = request.ilike(
+            'item_no',
+            escapeLike(suggestion.item_no.trim())
+          )
+        } else {
+          request = request.ilike(
+            'item_name',
+            escapeLike(suggestion.item_name.trim())
+          )
+        }
+
+        if (level !== 'both') {
+          request = request.eq(
+            'order.level',
+            level
+          )
+        }
+
+        const { data, error } = await request
+
+        if (error) {
+          throw new Error(error.message)
+        }
+
+        const page = (
+          data ?? []
+        ) as unknown as RawHistoryRow[]
+
+        all.push(...page)
+
+        if (page.length < PAGE_SIZE) {
+          break
+        }
+      }
+
+      if (requestId !== historyRequest.current) {
+        return
+      }
+
+      const normalised =
+        normaliseHistoryRows(all)
+
+      replaceHistory(normalised)
+
+      setStatusMessage(
+        normalised.length
+          ? `Showing ${normalised.length} order ` +
+            `row${normalised.length === 1 ? '' : 's'}`
+          : 'No requisition history for this code.'
+      )
+    } catch (error) {
+      if (requestId !== historyRequest.current) {
+        return
+      }
+
+      setStatusMessage(
+        `Failed to load order history: ${
+          error instanceof Error
+            ? error.message
+            : String(error)
+        }`
+      )
+    } finally {
+      if (requestId === historyRequest.current) {
+        setLoadingHistory(false)
+      }
     }
-
-    if (level !== 'both') {
-      queryBuilder = queryBuilder.eq('order.level', level)
-    }
-
-    const { data, error } = await queryBuilder
-
-    setLoadingHistory(false)
-
-    if (error) {
-      setStatusMessage(`Failed to load order history: ${error.message}`)
-      return
-    }
-
-    const normalised = normaliseHistoryRows((data ?? []) as RawHistoryRow[])
-    setHistoryRows(normalised)
-
-    if (normalised.length === 0) {
-      setStatusMessage('No historical orders found for that item')
-      return
-    }
-
-    setStatusMessage(
-      `Showing ${normalised.length} order row${normalised.length === 1 ? '' : 's'}`
-    )
   }
 
-  async function syncParentOrderComplete(orderId: string) {
+  async function syncParentOrderComplete(
+    orderId: string
+  ) {
     const { data, error } = await supabase
       .from('order_items')
       .select('complete')
       .eq('order_id', orderId)
 
-    if (error) {
-      throw new Error(error.message)
-    }
+    if (error) throw new Error(error.message)
 
     const orderComplete =
-      (data ?? []).length > 0 && (data ?? []).every((row) => row.complete === true)
+      (data ?? []).length > 0 &&
+      (data ?? []).every(
+        (row) => row.complete === true
+      )
 
     const { error: updateError } = await supabase
       .from('orders')
-      .update({ order_complete: orderComplete })
+      .update({
+        order_complete: orderComplete,
+      })
       .eq('id', orderId)
 
     if (updateError) {
@@ -453,10 +737,13 @@ export default function SearchMissingItemPage() {
   }
 
   async function saveSingleHistoryRow(
-    row: HistoryRow,
-    successMessage: string
+    row: HistoryRow
   ) {
-    setStatusMessage(`Saving requisition ${row.order?.requisition_number ?? 'row'}...`)
+    setStatusMessage(
+      `Saving requisition ${
+        row.order?.requisition_number ?? 'row'
+      }...`
+    )
 
     const { error } = await supabase
       .from('order_items')
@@ -470,154 +757,187 @@ export default function SearchMissingItemPage() {
       .eq('id', row.id)
 
     if (error) {
-      setStatusMessage(`Save failed: ${error.message}`)
+      setStatusMessage(
+        `Save failed: ${error.message}`
+      )
       return
     }
 
     try {
       await syncParentOrderComplete(row.order_id)
-      setTemporaryStatus(successMessage)
-    } catch (syncError) {
+      temporaryStatus(
+        `Saved ${row.item_name}`
+      )
+    } catch (error) {
       setStatusMessage(
-        syncError instanceof Error
-          ? `Item saved, but order status failed: ${syncError.message}`
+        error instanceof Error
+          ? `Item saved, but order status failed: ${error.message}`
           : 'Item saved, but order status failed'
       )
     }
   }
 
-  function scheduleSave(row: HistoryRow, successMessage: string, delay = 700) {
+  function scheduleSave(
+    row: HistoryRow,
+    delay: number
+  ) {
     if (autosaveTimers.current[row.id]) {
-      clearTimeout(autosaveTimers.current[row.id])
+      clearTimeout(
+        autosaveTimers.current[row.id]
+      )
     }
 
-    autosaveTimers.current[row.id] = setTimeout(() => {
-      void saveSingleHistoryRow(row, successMessage)
-    }, delay)
+    autosaveTimers.current[row.id] = setTimeout(
+      () => {
+        void saveSingleHistoryRow(row)
+        delete autosaveTimers.current[row.id]
+      },
+      delay
+    )
   }
 
-  function handleQtyReceivedChange(rowId: string, rawValue: string) {
-    const parsed = Number(rawValue)
+  function updateHistory(
+    rowId: string,
+    update: (row: HistoryRow) => HistoryRow,
+    delay: number
+  ) {
+    const next = historyRef.current.map(
+      (row) =>
+        row.id === rowId
+          ? update(row)
+          : row
+    )
 
-    setHistoryRows((prev) => {
-      const updated = prev.map((row) => {
-        if (row.id !== rowId) return row
+    replaceHistory(next)
 
-        const safeQtyReceived = Number.isNaN(parsed) ? 0 : parsed
-        const becomesComplete = safeQtyReceived >= row.qty_ordered
+    const changed = next.find(
+      (row) => row.id === rowId
+    )
+
+    if (changed) {
+      scheduleSave(changed, delay)
+    }
+  }
+
+  function handleQtyReceivedChange(
+    rowId: string,
+    value: string
+  ) {
+    const parsed = Number(value)
+
+    updateHistory(
+      rowId,
+      (row) => {
+        const qty = Number.isFinite(parsed)
+          ? parsed
+          : 0
+
+        const complete =
+          qty >= row.qty_ordered
 
         return {
           ...row,
-          qty_received: safeQtyReceived,
-          complete: becomesComplete,
-          follow_up: becomesComplete ? false : row.follow_up,
+          qty_received: qty,
+          complete,
+          follow_up: complete
+            ? false
+            : row.follow_up,
         }
-      })
-
-      const changedRow = updated.find((row) => row.id === rowId)
-      if (changedRow) {
-        scheduleSave(changedRow, `Saved ${changedRow.item_name}`, 700)
-      }
-
-      return updated
-    })
+      },
+      700
+    )
   }
 
   function handleCompleteToggle(rowId: string) {
-    setHistoryRows((prev) => {
-      const updated = prev.map((row) => {
-        if (row.id !== rowId) return row
-
-        if (!row.complete) {
-          return {
-            ...row,
-            qty_received: row.qty_ordered,
-            complete: true,
-            follow_up: false,
-          }
-        }
-
-        return {
-          ...row,
-          complete: false,
-        }
-      })
-
-      const changedRow = updated.find((row) => row.id === rowId)
-      if (changedRow) {
-        scheduleSave(changedRow, `Saved ${changedRow.item_name}`, 150)
-      }
-
-      return updated
-    })
+    updateHistory(
+      rowId,
+      (row) =>
+        row.complete
+          ? {
+              ...row,
+              complete: false,
+            }
+          : {
+              ...row,
+              qty_received: row.qty_ordered,
+              complete: true,
+              follow_up: false,
+            },
+      150
+    )
   }
 
   function handleFollowUpToggle(rowId: string) {
-    setHistoryRows((prev) => {
-      const updated = prev.map((row) =>
-        row.id === rowId ? { ...row, follow_up: !row.follow_up } : row
-      )
-
-      const changedRow = updated.find((row) => row.id === rowId)
-      if (changedRow) {
-        scheduleSave(changedRow, `Saved ${changedRow.item_name}`, 150)
-      }
-
-      return updated
-    })
+    updateHistory(
+      rowId,
+      (row) => ({
+        ...row,
+        follow_up: !row.follow_up,
+      }),
+      150
+    )
   }
 
   function handleBackOrderToggle(rowId: string) {
-    setHistoryRows((prev) => {
-      const updated = prev.map((row) =>
-        row.id === rowId ? { ...row, back_order: !row.back_order } : row
-      )
-
-      const changedRow = updated.find((row) => row.id === rowId)
-      if (changedRow) {
-        scheduleSave(changedRow, `Saved ${changedRow.item_name}`, 150)
-      }
-
-      return updated
-    })
+    updateHistory(
+      rowId,
+      (row) => ({
+        ...row,
+        back_order: !row.back_order,
+      }),
+      150
+    )
   }
 
-  function handleCommentsChange(rowId: string, value: string) {
-    setHistoryRows((prev) => {
-      const updated = prev.map((row) =>
-        row.id === rowId ? { ...row, comments: value } : row
-      )
-
-      const changedRow = updated.find((row) => row.id === rowId)
-      if (changedRow) {
-        scheduleSave(changedRow, `Saved ${changedRow.item_name}`, 900)
-      }
-
-      return updated
-    })
+  function handleCommentsChange(
+    rowId: string,
+    value: string
+  ) {
+    updateHistory(
+      rowId,
+      (row) => ({
+        ...row,
+        comments: value,
+      }),
+      900
+    )
   }
 
-  function handleLevelChange(level: LevelFilter) {
+  function handleLevelChange(
+    level: LevelFilter
+  ) {
     setActiveLevel(level)
 
     if (selectedItem) {
-      // Keep the chosen item and reload its history for the selected level.
       setSuggestions([])
-      void loadHistoryForSuggestion(selectedItem, level)
+      void loadHistoryForSuggestion(
+        selectedItem,
+        level
+      )
     } else if (query.trim()) {
-      // Refresh search suggestions when switching levels.
       void handleSearch(level)
     } else {
-      setStatusMessage('Type an item name or item code, then click Search')
+      setStatusMessage(
+        'Type an item name or item code, then click Search'
+      )
     }
   }
 
   function clearSearch() {
+    ++searchRequest.current
+    ++historyRequest.current
+
+    setSearching(false)
+    setLoadingHistory(false)
+
     setQuery('')
     setSuggestions([])
     setSelectedItem(null)
-    setHistoryRows([])
-    setStatusMessage('Type an item name or item code, then click Search')
+    replaceHistory([])
+
+    setStatusMessage(
+      'Type an item name or item code, then click Search'
+    )
   }
 
   return (
@@ -625,12 +945,12 @@ export default function SearchMissingItemPage() {
       <div
         style={{
           border: '4px solid blue',
-          padding: '12px',
-          marginBottom: '16px',
+          padding: 12,
+          marginBottom: 16,
           display: 'flex',
           justifyContent: 'space-between',
           alignItems: 'center',
-          gap: '12px',
+          gap: 12,
           backgroundColor: '#f3f4f6',
         }}
       >
@@ -640,7 +960,7 @@ export default function SearchMissingItemPage() {
             backgroundColor: 'black',
             color: 'white',
             border: '2px solid black',
-            borderRadius: '8px',
+            borderRadius: 8,
             padding: '10px 16px',
             fontWeight: 700,
             textDecoration: 'none',
@@ -653,49 +973,71 @@ export default function SearchMissingItemPage() {
         <div
           style={{
             fontWeight: 700,
-            fontSize: '16px',
+            fontSize: 16,
           }}
         >
           Search Missing Item
         </div>
       </div>
 
-      <h1 className="mb-6 text-2xl font-bold">Search Missing Item</h1>
+      <h1 className="mb-6 text-2xl font-bold">
+        Search Missing Item
+      </h1>
 
       <div className="mb-4 flex flex-wrap items-center gap-2">
-        <span className="mr-1 font-bold">Show level:</span>
-        {([3, 5, 'both'] as const).map((level) => {
-          const isActive = activeLevel === level
-          return (
-            <button
-              key={level}
-              type="button"
-              onClick={() => handleLevelChange(level)}
-              aria-pressed={isActive}
-              style={{
-                backgroundColor: isActive ? '#facc15' : '#ffffff',
-                color: '#111111',
-                border: '3px solid #111111',
-                borderRadius: '8px',
-                padding: '10px 16px',
-                fontWeight: 800,
-                fontSize: '15px',
-                cursor: 'pointer',
-                boxShadow: isActive ? '0 2px 5px rgba(0,0,0,0.2)' : 'none',
-              }}
-            >
-              {isActive ? '✓ ' : ''}
-              {level === 'both' ? 'Both Levels' : `L${level}`}
-            </button>
-          )
-        })}
+        <span className="mr-1 font-bold">
+          Show level:
+        </span>
+
+        {([3, 5, 'both'] as const).map(
+          (level) => {
+            const isActive =
+              activeLevel === level
+
+            return (
+              <button
+                key={level}
+                type="button"
+                onClick={() =>
+                  handleLevelChange(level)
+                }
+                aria-pressed={isActive}
+                style={{
+                  backgroundColor: isActive
+                    ? '#facc15'
+                    : '#ffffff',
+                  color: '#111111',
+                  border: '3px solid #111111',
+                  borderRadius: 8,
+                  padding: '10px 16px',
+                  fontWeight: 800,
+                  fontSize: 15,
+                  cursor: 'pointer',
+                  boxShadow: isActive
+                    ? '0 2px 5px rgba(0,0,0,0.2)'
+                    : 'none',
+                }}
+              >
+                {isActive ? '✓ ' : ''}
+                {level === 'both'
+                  ? 'Both Levels'
+                  : `L${level}`}
+              </button>
+            )
+          }
+        )}
       </div>
 
-      <div className="mb-4 text-sm text-gray-700">{statusMessage}</div>
+      <div
+        className="mb-4 text-sm text-gray-700"
+        role="status"
+      >
+        {statusMessage}
+      </div>
 
       <form
-        onSubmit={(e) => {
-          e.preventDefault()
+        onSubmit={(event) => {
+          event.preventDefault()
           void handleSearch()
         }}
         className="mb-6 flex flex-wrap items-center gap-3"
@@ -703,7 +1045,9 @@ export default function SearchMissingItemPage() {
         <input
           type="text"
           value={query}
-          onChange={(e) => setQuery(e.target.value)}
+          onChange={(event) =>
+            setQuery(event.target.value)
+          }
           placeholder="Search by item code or item name"
           className="w-full max-w-xl rounded border bg-white p-3 text-black"
         />
@@ -715,20 +1059,20 @@ export default function SearchMissingItemPage() {
             backgroundColor: '#2563eb',
             color: '#ffffff',
             border: '2px solid #1d4ed8',
-            borderRadius: '8px',
+            borderRadius: 8,
             padding: '10px 16px',
             fontWeight: 700,
-            fontSize: '14px',
-            lineHeight: 1.2,
-            display: 'inline-block',
-            minWidth: '110px',
-            textAlign: 'center',
-            cursor: searching ? 'not-allowed' : 'pointer',
+            fontSize: 14,
+            minWidth: 110,
+            cursor: searching
+              ? 'not-allowed'
+              : 'pointer',
             opacity: searching ? 0.6 : 1,
-            boxShadow: '0 1px 2px rgba(0,0,0,0.15)',
           }}
         >
-          {searching ? 'Searching...' : 'Search'}
+          {searching
+            ? 'Searching...'
+            : 'Search'}
         </button>
 
         <button
@@ -747,39 +1091,49 @@ export default function SearchMissingItemPage() {
           </h2>
 
           <div className="grid gap-3">
-            {suggestions.map((suggestion) => {
-              const key = `${suggestion.item_no}|||${suggestion.item_name}`
+            {suggestions.map((item) => {
+              const key =
+                `${item.item_no}|||${item.item_name}`
+
               const isSelected =
-                selectedItem?.item_no === suggestion.item_no &&
-                selectedItem?.item_name === suggestion.item_name
+                selectedItem?.item_no === item.item_no &&
+                selectedItem?.item_name === item.item_name
 
               return (
                 <button
                   key={key}
                   type="button"
-                  onClick={() => void loadHistoryForSuggestion(suggestion)}
+                  onClick={() =>
+                    void loadHistoryForSuggestion(item)
+                  }
                   style={{
-                    backgroundColor: isSelected ? '#dbeafe' : '#ffffff',
-                    color: '#111111',
+                    backgroundColor: isSelected
+                      ? '#dbeafe'
+                      : '#ffffff',
                     border: isSelected
                       ? '2px solid #2563eb'
                       : '1px solid #d1d5db',
-                    borderRadius: '8px',
+                    borderRadius: 8,
                     padding: '12px 14px',
                     fontWeight: 600,
                     textAlign: 'left',
+                    color: '#111111',
                     cursor: 'pointer',
                   }}
                 >
-                  <div>{suggestion.item_name || 'Unnamed item'}</div>
+                  <div>
+                    {item.item_name ||
+                      'Unnamed item'}
+                  </div>
+
                   <div
                     style={{
-                      fontSize: '13px',
+                      fontSize: 13,
                       color: '#4b5563',
-                      marginTop: '4px',
+                      marginTop: 4,
                     }}
                   >
-                    Code: {suggestion.item_no || '—'}
+                    Code: {item.item_no || '—'}
                   </div>
                 </button>
               )
@@ -790,8 +1144,15 @@ export default function SearchMissingItemPage() {
 
       {selectedItem && (
         <div className="mb-4 rounded border bg-gray-50 p-4">
-          <div className="font-semibold">Selected Item</div>
-          <div className="mt-1">{selectedItem.item_name || 'Unnamed item'}</div>
+          <div className="font-semibold">
+            Selected Item
+          </div>
+
+          <div className="mt-1">
+            {selectedItem.item_name ||
+              'Unnamed item'}
+          </div>
+
           <div className="text-sm text-gray-600">
             Code: {selectedItem.item_no || '—'}
           </div>
@@ -799,7 +1160,9 @@ export default function SearchMissingItemPage() {
       )}
 
       {loadingHistory && (
-        <div className="rounded border bg-white p-4">Loading order history...</div>
+        <div className="rounded border bg-white p-4">
+          Loading order history...
+        </div>
       )}
 
       {!loadingHistory && selectedItem && (
@@ -807,19 +1170,28 @@ export default function SearchMissingItemPage() {
           <table className="min-w-full border-collapse">
             <thead>
               <tr className="border-b bg-gray-100 text-left text-black">
-                <th className="p-3 font-semibold">Req No.</th>
-                <th className="p-3 font-semibold">Level</th>
-                <th className="p-3 font-semibold">PO No.</th>
-                <th className="p-3 font-semibold">Item</th>
-                <th className="p-3 font-semibold">Code</th>
-                <th className="p-3 font-semibold">Qty Ordered</th>
-                <th className="p-3 font-semibold">Qty Received</th>
-                <th className="p-3 font-semibold">Date Ordered</th>
-                <th className="p-3 font-semibold">Complete</th>
-                <th className="p-3 font-semibold">Follow Up</th>
-                <th className="p-3 font-semibold">Back Order</th>
-                <th className="p-3 font-semibold">Comments</th>
-                <th className="p-3 font-semibold">Open Order</th>
+                {[
+                  'Req No.',
+                  'Level',
+                  'PO No.',
+                  'Item',
+                  'Code',
+                  'Qty Ordered',
+                  'Qty Received',
+                  'Date Ordered',
+                  'Complete',
+                  'Follow Up',
+                  'Back Order',
+                  'Comments',
+                  'Open Order',
+                ].map((heading) => (
+                  <th
+                    key={heading}
+                    className="p-3 font-semibold"
+                  >
+                    {heading}
+                  </th>
+                ))}
               </tr>
             </thead>
 
@@ -829,16 +1201,34 @@ export default function SearchMissingItemPage() {
                   key={row.id}
                   className="border-b align-top bg-white text-black even:bg-gray-50"
                 >
-                  <td className="p-3">{row.order?.requisition_number || '—'}</td>
                   <td className="p-3">
-                    {row.order?.level === 3 || row.order?.level === 5
+                    {row.order?.requisition_number ||
+                      '—'}
+                  </td>
+
+                  <td className="p-3">
+                    {row.order?.level === 3 ||
+                    row.order?.level === 5
                       ? `L${row.order.level}`
                       : '—'}
                   </td>
-                  <td className="p-3">{row.order?.po_number || '—'}</td>
-                  <td className="p-3">{row.item_name || '—'}</td>
-                  <td className="p-3">{row.item_no || '—'}</td>
-                  <td className="p-3">{formatQty(row.qty_ordered)}</td>
+
+                  <td className="p-3">
+                    {row.order?.po_number || '—'}
+                  </td>
+
+                  <td className="p-3">
+                    {row.item_name || '—'}
+                  </td>
+
+                  <td className="p-3">
+                    {row.item_no || '—'}
+                  </td>
+
+                  <td className="p-3">
+                    {formatQty(row.qty_ordered)}
+                  </td>
+
                   <td className="p-3">
                     <input
                       type="number"
@@ -846,109 +1236,76 @@ export default function SearchMissingItemPage() {
                       step="any"
                       className="w-24 rounded border bg-white p-2 text-black"
                       value={row.qty_received}
-                      onChange={(e) =>
-                        handleQtyReceivedChange(row.id, e.target.value)
+                      onChange={(event) =>
+                        handleQtyReceivedChange(
+                          row.id,
+                          event.target.value
+                        )
                       }
                     />
                   </td>
+
                   <td className="p-3">
-                    {formatDateForDisplay(row.order?.order_date)}
+                    {formatDate(
+                      row.order?.order_date
+                    )}
                   </td>
+
                   <td className="p-3">
-                    <button
-                      type="button"
-                      onClick={() => handleCompleteToggle(row.id)}
-                      title="Complete"
-                      style={{
-                        width: '20px',
-                        height: '20px',
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        borderRadius: '4px',
-                        border: row.complete
-                          ? '2px solid #166534'
-                          : '2px solid #9ca3af',
-                        backgroundColor: row.complete ? '#16a34a' : '#ffffff',
-                        color: row.complete ? '#ffffff' : 'transparent',
-                        fontSize: '12px',
-                        fontWeight: 700,
-                        lineHeight: 1,
-                        cursor: 'pointer',
-                        padding: 0,
-                      }}
-                    >
-                      ✓
-                    </button>
+                    <CheckButton
+                      checked={row.complete}
+                      label="Complete"
+                      color="#16a34a"
+                      border="#166534"
+                      onClick={() =>
+                        handleCompleteToggle(row.id)
+                      }
+                    />
                   </td>
+
                   <td className="p-3">
-                    <button
-                      type="button"
-                      onClick={() => handleFollowUpToggle(row.id)}
-                      title="Follow Up"
-                      style={{
-                        width: '20px',
-                        height: '20px',
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        borderRadius: '4px',
-                        border: row.follow_up
-                          ? '2px solid #991b1b'
-                          : '2px solid #9ca3af',
-                        backgroundColor: row.follow_up ? '#dc2626' : '#ffffff',
-                        color: row.follow_up ? '#ffffff' : 'transparent',
-                        fontSize: '12px',
-                        fontWeight: 700,
-                        lineHeight: 1,
-                        cursor: 'pointer',
-                        padding: 0,
-                      }}
-                    >
-                      ✓
-                    </button>
+                    <CheckButton
+                      checked={row.follow_up}
+                      label="Follow Up"
+                      color="#dc2626"
+                      border="#991b1b"
+                      onClick={() =>
+                        handleFollowUpToggle(row.id)
+                      }
+                    />
                   </td>
+
                   <td className="p-3">
-                    <button
-                      type="button"
-                      onClick={() => handleBackOrderToggle(row.id)}
-                      title="Back Order"
-                      aria-label="Back Order"
-                      aria-pressed={row.back_order}
-                      style={{
-                        width: '20px',
-                        height: '20px',
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        borderRadius: '4px',
-                        border: row.back_order
-                          ? '2px solid #c2410c'
-                          : '2px solid #9ca3af',
-                        backgroundColor: row.back_order ? '#f97316' : '#ffffff',
-                        color: row.back_order ? '#ffffff' : 'transparent',
-                        fontSize: '12px',
-                        fontWeight: 700,
-                        lineHeight: 1,
-                        cursor: 'pointer',
-                        padding: 0,
-                      }}
-                    >
-                      ✓
-                    </button>
+                    <CheckButton
+                      checked={row.back_order}
+                      label="Back Order"
+                      color="#f97316"
+                      border="#c2410c"
+                      onClick={() =>
+                        handleBackOrderToggle(row.id)
+                      }
+                    />
                   </td>
+
                   <td className="p-3">
                     <input
                       type="text"
                       className="w-72 rounded border bg-white p-2 text-black"
                       value={row.comments}
-                      onChange={(e) =>
-                        handleCommentsChange(row.id, e.target.value)
+                      onChange={(event) =>
+                        handleCommentsChange(
+                          row.id,
+                          event.target.value
+                        )
                       }
                     />
                   </td>
+
                   <td className="p-3">
-                    <Link href={`/orders/${row.order_id}`} className="underline">
+                    <Link
+                      href={`/orders/${row.order_id}`}
+                      className="underline"
+                    >
                       Open
                     </Link>
                   </td>
@@ -957,7 +1314,10 @@ export default function SearchMissingItemPage() {
 
               {historyRows.length === 0 && (
                 <tr>
-                  <td colSpan={13} className="p-6 text-center text-gray-500">
+                  <td
+                    colSpan={13}
+                    className="p-6 text-center text-gray-500"
+                  >
                     No order history found for this item.
                   </td>
                 </tr>
